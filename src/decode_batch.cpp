@@ -20,12 +20,23 @@ int32_t checked_kv_row(int kv_slot, int position, int kv_head, int n_kv_heads, i
 
 }  // namespace
 
+int decode_attention_bucket_length(int required_length, int context_capacity, int bucket_tokens) {
+    if (required_length < 1 || required_length > context_capacity || bucket_tokens < 1) {
+        throw std::invalid_argument("invalid decode attention bucket dimensions");
+    }
+    // Widen before rounding so lengths near INT_MAX cannot overflow.
+    const int64_t bucket_length =
+        ((static_cast<int64_t>(required_length) - 1) / bucket_tokens + 1) * bucket_tokens;
+    return static_cast<int>(std::min<int64_t>(context_capacity, bucket_length));
+}
+
 DecodeBatchInputData make_decode_batch_input_data(
     const std::vector<int>& positions,
     const std::vector<int>& kv_slots,
     int n_kv_heads,
     int kv_capacity,
-    int kv_slot_capacity) {
+    int kv_slot_capacity,
+    int padded_attention_length) {
     if (positions.empty()) {
         throw std::invalid_argument("decode batch inputs require at least one position");
     }
@@ -47,6 +58,12 @@ DecodeBatchInputData make_decode_batch_input_data(
         }
         result.attention_length = std::max(result.attention_length, position + 1);
     }
+    if (padded_attention_length != 0) {
+        if (padded_attention_length < result.attention_length || padded_attention_length > kv_capacity) {
+            throw std::invalid_argument("padded decode attention length is outside required length and capacity");
+        }
+        result.attention_length = padded_attention_length;
+    }
 
     result.positions.reserve(positions.size());
     result.kv_write_rows.reserve(positions.size() * static_cast<size_t>(n_kv_heads));
@@ -65,6 +82,8 @@ DecodeBatchInputData make_decode_batch_input_data(
         }
         for (int kv_head = 0; kv_head < n_kv_heads; ++kv_head) {
             for (int attention_pos = 0; attention_pos < result.attention_length; ++attention_pos) {
+                // Masked positions are still gathered: read valid initialized KV
+                // from position zero of this slot/head, then mask out its score.
                 const int readable_pos = attention_pos <= position ? attention_pos : 0;
                 result.kv_read_rows.push_back(
                     checked_kv_row(kv_slot, readable_pos, kv_head, n_kv_heads, kv_capacity));

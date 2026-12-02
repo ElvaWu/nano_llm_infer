@@ -132,6 +132,33 @@ void move_model_weights_to_backend(Model& model, ggml_backend_buffer_type_t buff
 
 }  // namespace
 
+// Own metadata, scratch allocations, and CUDA captures together. Model/KV tensors
+// and the CPU backend are shared and must outlive every entry.
+struct ModelRuntime::DecodeGraphEntry {
+    size_t batch_size = 0;
+    int attention_length = 0;
+    ggml_context* ctx = nullptr;
+    ggml_backend_t cuda_backend = nullptr;
+    ggml_backend_sched_t sched = nullptr;
+    ggml_cgraph* graph = nullptr;
+    ggml_tensor* tokens = nullptr;
+    TransformerBatchInputs inputs;
+    ggml_tensor* next_tokens = nullptr;
+
+    ~DecodeGraphEntry() {
+        if (sched != nullptr) {
+            ggml_backend_sched_synchronize(sched);
+            ggml_backend_sched_free(sched);
+        }
+        if (cuda_backend != nullptr) {
+            ggml_backend_free(cuda_backend);
+        }
+        if (ctx != nullptr) {
+            ggml_free(ctx);
+        }
+    }
+};
+
 GenerationSession::GenerationSession(int eos_token)
     : eos_token_(eos_token) {
 }
@@ -172,6 +199,9 @@ GenerationSession& GenerationSession::operator=(GenerationSession&& other) noexc
 
 ModelRuntime::ModelRuntime(RuntimeConfig config)
     : config_(std::move(config)) {
+    if (config_.decode.attention_bucket_tokens < 1 || config_.decode.max_cached_graphs < 1) {
+        throw std::invalid_argument("decode attention bucket and cache capacity must be positive");
+    }
     ensure_valid_omp_threads(config_.model.compute_threads);
 
 #if defined(NANO_LLM_ENABLE_CUDA)
@@ -213,6 +243,7 @@ ModelRuntime::ModelRuntime(RuntimeConfig config)
 }
 
 ModelRuntime::~ModelRuntime() {
+    decode_graph_cache_.clear();
     free_kv_cache(kv_arena_);
     transformer_.reset();
     if (sched_ != nullptr) {
@@ -261,6 +292,8 @@ void ModelRuntime::ensure_kv_arena_capacity(int capacity) {
         }
     }
 
+    // Captured graphs retain KV addresses, so retire them before replacing the arena.
+    decode_graph_cache_.clear();
     free_kv_cache(kv_arena_);
     kv_arena_ = make_kv_cache(model_, config_.limits.context_tokens, capacity, runtime_buffer_type_);
     kv_arena_capacity_ = capacity;
@@ -510,6 +543,112 @@ bool ModelRuntime::decode_next(
     return batch[0].produced;
 }
 
+std::vector<int32_t> ModelRuntime::compute_cached_decode(
+    const std::vector<int>& tokens,
+    const std::vector<int>& positions,
+    const std::vector<int>& kv_slots) {
+    const int attention_length = decode_attention_bucket_length(
+        *std::max_element(positions.begin(), positions.end()) + 1,
+        kv_arena_.max_seq_len,
+        config_.decode.attention_bucket_tokens);
+    const DecodeBatchInputData input_data = make_decode_batch_input_data(
+        positions, kv_slots, kv_arena_.n_kv_heads, kv_arena_.max_seq_len,
+        kv_arena_capacity_, attention_length);
+    auto cached = std::find_if(
+        decode_graph_cache_.begin(), decode_graph_cache_.end(),
+        [&](const std::unique_ptr<DecodeGraphEntry>& entry) {
+            return entry->batch_size == tokens.size() && entry->attention_length == attention_length;
+        });
+    // Entries run from least to most recently used; a hit moves to the back.
+    if (cached != decode_graph_cache_.end()) {
+        auto entry = std::move(*cached);
+        decode_graph_cache_.erase(cached);
+        decode_graph_cache_.push_back(std::move(entry));
+    } else {
+        // Tensorized decode has a batch-independent node budget. Reserve metadata
+        // for nodes and auxiliary tensors, rather than retaining the full arena limit.
+        const size_t metadata_bytes = ggml_graph_overhead_custom(kRuntimeGraphSize, false) +
+            2 * kRuntimeGraphSize * ggml_tensor_overhead();
+        if (metadata_bytes > config_.memory.decode_ctx_bytes) {
+            throw std::runtime_error("decode graph metadata exceeds configured decode arena limit");
+        }
+        if (decode_graph_cache_.size() >= config_.decode.max_cached_graphs) {
+            decode_graph_cache_.erase(decode_graph_cache_.begin());
+        }
+        auto entry = std::make_unique<DecodeGraphEntry>();
+        entry->batch_size = tokens.size();
+        entry->attention_length = attention_length;
+        entry->ctx = create_no_alloc_context(metadata_bytes);
+        if (entry->ctx == nullptr) {
+            throw std::runtime_error("failed to allocate cached decode compute context");
+        }
+#if defined(NANO_LLM_ENABLE_CUDA)
+        // A backend per entry isolates CUDA scratch pools and releases captured
+        // graphs on eviction while still using the shared device's weights and KV.
+        entry->cuda_backend = ggml_backend_cuda_init(0);
+#endif
+        if (entry->cuda_backend == nullptr) {
+            throw std::runtime_error("failed to initialize cached decode CUDA backend");
+        }
+        ggml_backend_t entry_backends[] = {entry->cuda_backend, cpu_backend_};
+        entry->sched = ggml_backend_sched_new(
+            entry_backends, nullptr, 2, kRuntimeGraphSize, false, true);
+        if (entry->sched == nullptr) {
+            throw std::runtime_error("failed to initialize cached decode scheduler");
+        }
+        ggml_context* ctx = entry->ctx;
+        entry->tokens = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, tokens.size());
+        entry->inputs.positions = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, input_data.positions.size());
+        entry->inputs.kv_write_rows = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, input_data.kv_write_rows.size());
+        entry->inputs.kv_read_rows = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, input_data.kv_read_rows.size());
+        entry->inputs.attention_mask = ggml_new_tensor_4d(
+            ctx, GGML_TYPE_F16, attention_length, 1, 1, tokens.size());
+        entry->inputs.attention_length = attention_length;
+        // Persistent inputs bypass the temporary thread-local input registry,
+        // which prefill and exact-length decode clear after each graph.
+        for (ggml_tensor* input : {entry->tokens, entry->inputs.positions, entry->inputs.kv_write_rows,
+                                  entry->inputs.kv_read_rows, entry->inputs.attention_mask}) {
+            ggml_set_input(input);
+        }
+        transformer_->set_compute_ctx(ctx);
+        ggml_tensor* embeds = ggml_get_rows(ctx, get_tensor_by_name(model_, kTokenEmbeddingName), entry->tokens);
+        ggml_tensor* logits = transformer_->forward_logits_batched(embeds, entry->inputs, &kv_arena_);
+        entry->next_tokens = ggml_argmax(ctx, logits);
+        ggml_set_output(entry->next_tokens);
+        entry->graph = ggml_new_graph_custom(ctx, kRuntimeGraphSize, false);
+        ggml_build_forward_expand(entry->graph, entry->next_tokens);
+        if (!ggml_backend_sched_alloc_graph(entry->sched, entry->graph)) {
+            throw std::runtime_error("failed to allocate cached decode graph");
+        }
+        decode_graph_cache_.push_back(std::move(entry));
+    }
+
+    // Change contents only: resetting/reallocating the scheduler could invalidate
+    // the stable tensor addresses needed for CUDA graph replay.
+    DecodeGraphEntry& entry = *decode_graph_cache_.back();
+    const std::vector<int32_t> token_data(tokens.begin(), tokens.end());
+    ggml_backend_tensor_set(entry.tokens, token_data.data(), 0, token_data.size() * sizeof(int32_t));
+    ggml_backend_tensor_set(entry.inputs.positions, input_data.positions.data(), 0,
+                            input_data.positions.size() * sizeof(int32_t));
+    ggml_backend_tensor_set(entry.inputs.kv_write_rows, input_data.kv_write_rows.data(), 0,
+                            input_data.kv_write_rows.size() * sizeof(int32_t));
+    ggml_backend_tensor_set(entry.inputs.kv_read_rows, input_data.kv_read_rows.data(), 0,
+                            input_data.kv_read_rows.size() * sizeof(int32_t));
+    ggml_backend_tensor_set(entry.inputs.attention_mask, input_data.attention_mask.data(), 0,
+                            input_data.attention_mask.size() * sizeof(ggml_fp16_t));
+    // Normal decode calls provide GGML's warmup/capture executions. This call also
+    // synchronizes shared KV writes before another entry or prefill can use them.
+    const ggml_status status = ggml_backend_sched_graph_compute(entry.sched, entry.graph);
+    if (status != GGML_STATUS_SUCCESS) {
+        throw std::runtime_error(std::string("cached decode graph compute failed: ") +
+                                 ggml_status_to_string(status));
+    }
+    std::vector<int32_t> next_token_data(tokens.size());
+    ggml_backend_tensor_get(entry.next_tokens, next_token_data.data(), 0,
+                            next_token_data.size() * sizeof(int32_t));
+    return next_token_data;
+}
+
 void ModelRuntime::decode_batch(std::vector<DecodeBatchItem>* batch) {
     if (batch == nullptr) {
         throw std::invalid_argument("decode_batch received null batch");
@@ -607,6 +746,16 @@ void ModelRuntime::decode_batch(std::vector<DecodeBatchItem>* batch) {
     }
 
     if (active_indices.empty()) {
+        return;
+    }
+
+    if (cuda_backend_ != nullptr && config_.decode.enable_graph_reuse) {
+        const std::vector<int32_t> next_token_data = compute_cached_decode(tokens, positions, kv_slots);
+        for (size_t slot = 0; slot < active_indices.size(); ++slot) {
+            GenerationSession* session = (*batch)[active_indices[slot]].session;
+            session->next_token_ = next_token_data[slot];
+            session->kv_filled_++;
+        }
         return;
     }
 
