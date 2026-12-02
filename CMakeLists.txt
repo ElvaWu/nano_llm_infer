@@ -9,6 +9,7 @@ set(BUILD_SHARED_LIBS   OFF CACHE BOOL "" FORCE)
 set(GGML_BUILD_TESTS    OFF CACHE BOOL "" FORCE)
 set(GGML_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(GGML_METAL          OFF CACHE BOOL "" FORCE)
+option(GGML_CUDA_GRAPHS "Enable CUDA graph capture and replay" ON)
 set(NANO_LLM_TEST_MODEL "" CACHE STRING "Optional GGUF model path for model-backed smoke tests")
 set(NANO_LLM_TEST_QWEN_MODEL "" CACHE STRING "Optional Qwen2 GGUF path for tokenizer and smoke tests")
 
@@ -107,6 +108,15 @@ add_executable(unit_decode_batch
 )
 target_link_libraries(unit_decode_batch PRIVATE nano_llm_infer_lib)
 add_test(NAME unit_decode_batch COMMAND unit_decode_batch)
+
+add_executable(unit_decode_graph
+    tests/unit_decode_graph.cpp
+)
+target_link_libraries(unit_decode_graph PRIVATE nano_llm_infer_lib)
+target_compile_definitions(unit_decode_graph PRIVATE
+    NANO_LLM_TEST_MODEL_PATH="${NANO_LLM_TEST_MODEL}"
+    NANO_LLM_TEST_QWEN_MODEL_PATH="${NANO_LLM_TEST_QWEN_MODEL}")
+add_test(NAME unit_decode_graph COMMAND unit_decode_graph)
 
 add_executable(unit_rms_norm
     tests/unit_rms_norm.cpp

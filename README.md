@@ -84,6 +84,9 @@ cmake --build build_cuda -j4
 ```
 
 When `GGML_CUDA` is enabled, the project compiles with `NANO_LLM_ENABLE_CUDA`.
+CUDA graph capture and replay default to ON. Existing build caches retain their
+setting; pass `-DGGML_CUDA_GRAPHS=ON` when reconfiguring an older CUDA build.
+Explicit `-DGGML_CUDA_GRAPHS=OFF` remains supported.
 If NVML is found, benchmark GPU utilization and VRAM metrics are enabled with
 `NANO_LLM_ENABLE_NVML`.
 
@@ -367,10 +370,24 @@ limits.context_tokens   512
 limits.default_max_new_tokens 600
 memory.prefill_ctx_bytes       512 MiB
 memory.decode_ctx_bytes        256 MiB
+decode.enable_graph_reuse      true
+decode.attention_bucket_tokens 64
+decode.max_cached_graphs       4
 ```
 
 The benchmark entrypoint increases graph arena defaults to 768 MiB for prefill and
 512 MiB for decode.
+
+CUDA decode retains up to four graphs, keyed by active batch size and attention
+length rounded up to 64 tokens (capped at context capacity). Each graph owns its
+scratch buffers and CUDA backend, sharing the model weights and KV arena. Graph
+metadata is sized from the tensorized graph budget and must fit within
+`memory.decode_ctx_bytes`. Entries warm up during normal decode and are evicted
+in least recently used order. Resizing the KV arena clears the cache.
+Set `config.decode.enable_graph_reuse = false` to use exact-length decode graphs;
+CPU execution always uses that path. `GGML_CUDA_DISABLE_GRAPHS=1` disables CUDA
+replay while retaining graph and buffer reuse. Remove that environment variable
+to enable replay; setting it to `0` also disables replay.
 
 ## Development Notes
 

@@ -39,10 +39,20 @@ struct RuntimeMemoryConfig {
     size_t decode_ctx_bytes = 256ull * 1024 * 1024;
 };
 
+struct RuntimeDecodeConfig {
+    // CUDA-only graph/buffer reuse; CUDA replay still follows GGML's graph controls.
+    bool enable_graph_reuse = true;
+    // Round attention lengths up to this multiple, capped at context capacity.
+    int attention_bucket_tokens = 64;
+    // Bound retained graphs and scratch buffers across batch/bucket combinations.
+    size_t max_cached_graphs = 4;
+};
+
 struct RuntimeConfig {
     RuntimeModelConfig model;
     RuntimeLimitsConfig limits;
     RuntimeMemoryConfig memory;
+    RuntimeDecodeConfig decode;
 };
 
 struct GenerationOptions {
@@ -122,6 +132,12 @@ public:
     void release_kv_slot(GenerationSession* session);
 
 private:
+    struct DecodeGraphEntry;
+    std::vector<int32_t> compute_cached_decode(
+        const std::vector<int>& tokens,
+        const std::vector<int>& positions,
+        const std::vector<int>& kv_slots);
+
     RuntimeConfig config_;
     GGUFLoader loader_;
     Model model_;
@@ -136,6 +152,7 @@ private:
     ggml_backend_sched_t sched_ = nullptr;
     ggml_backend_buffer_type_t runtime_buffer_type_ = nullptr;
     std::vector<ggml_backend_t> backends_;
+    std::vector<std::unique_ptr<DecodeGraphEntry>> decode_graph_cache_;
 };
 
 std::string build_prompt(const Tokenizer& tokenizer, const std::vector<ChatMessage>& messages);
